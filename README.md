@@ -311,14 +311,20 @@ upload. So a notification only posts when:
 
 - the video isn't in the seen list yet and its `updated` time is within `EDIT_GAP_MINUTES` (60) of its `published`
   time (an edit moves `updated` forward), or
-- it's in the seen list and the channel has **Re-post edits** on.
+- it's in the seen list and the channel has **Re-post edits** on, or
+- it looks like an edit, but the channel's public feed shows it only just became public (see below).
+
+A video that sat members-only, private, unlisted or scheduled before going public needs that last check. Its
+going-public ping keeps the original **upload** time as `published`, so it looks exactly like an edit to an old
+video. The channel's public uploads feed (`UULF…` without Shorts, or `UU…` when the channel posts Shorts) has the
+answer: there, `published` is when the video became **public**. So for a never-announced video that looks like an
+edit, the Worker fetches that feed once. If the feed's `published` is within `EDIT_GAP_MINUTES` of the ping's
+`updated`, the video just went public and is posted, however old it is. If the feed shows it public since long
+before, or it isn't in the feed (the 15 latest uploads), it's an edit and is skipped.
 
 Everything else is skipped, with the reason in the logs. That covers edits to videos published before the Worker
 started tracking a channel, and to videos whose seen line has expired, so letting entries expire can't cause a
 re-post either.
-
-Known gap: a members-only video that later goes public is skipped too, because its ping looks the same as an edit
-ping. See [TODO](#todo).
 
 ### Free plan budget
 
@@ -388,7 +394,7 @@ src/
   channels.js    channel storage + validation, default template
   feed.js        Atom payload parser
   seen.js        seen-list format
-  policy.js      post-or-skip decision for each notification
+  policy.js      post-or-skip decision for each notification, incl. the public-feed check
   discord.js     template rendering + webhook sender
   hub.js         hub subscribe + signature check
   shorts.js      Shorts detection
@@ -397,22 +403,6 @@ scripts/
 test/            unit tests + fixture payloads
 channels.example.json   example channel list for a bulk import
 ```
-
-## TODO
-
-- **Post members-only videos when they go public.** YouTube doesn't appear to send hub notifications for
-  members-only uploads, and when one goes public the ping looks exactly like an edit ping on an old video: never
-  seen here, with `updated` long after `published`. So today it's skipped. The ping itself can't tell the two apart,
-  and neither can oEmbed (it answers the same for members-only and public videos). The watch page and player API
-  are behind YouTube's bot checks from Cloudflare's IPs. Planned approach, using a YouTube Data API key:
-  - record each tracked channel's public videos when it's added (its uploads playlist minus its members-only
-    `UUMO…` playlist);
-  - treat a ping for any video not yet known as "just became visible" and post it regardless of age (new
-    uploads, members-only or private videos going public, premieres);
-  - treat known videos' pings as edits (skip, or re-post with **Re-post edits**).
-
-  To verify first: that the `UUMO…` playlist can be read through the Data API, and whether the uploads playlist
-  includes members-only videos.
 
 ## License
 

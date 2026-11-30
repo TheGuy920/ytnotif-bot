@@ -57,3 +57,9 @@ test('isFeed rejects non-feeds', () => {
     assert.equal(isFeed('hello'), false);
     assert.equal(isFeed('<html><body></body></html>'), false);
 });
+
+test('uploads feed URL follows the Shorts setting', async () => {
+    const { uploadsFeedUrl } = await import('../src/feed.js');
+    assert.equal(uploadsFeedUrl('UCabcdefghijklmnopqrstuv', { includeShorts: false }), 'https://www.youtube.com/feeds/videos.xml?playlist_id=UULFabcdefghijklmnopqrstuv');
+    assert.equal(uploadsFeedUrl('UCabcdefghijklmnopqrstuv', { includeShorts: true }), 'https://www.youtube.com/feeds/videos.xml?playlist_id=UUabcdefghijklmnopqrstuv');
+});

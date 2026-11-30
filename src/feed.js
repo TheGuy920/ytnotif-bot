@@ -56,3 +56,25 @@ export function parseFeed(xml) {
     }
     return entries;
 }
+
+// URL of a channel's public uploads feed (15 latest). UULF… leaves Shorts
+// out, UU… includes them.
+export function uploadsFeedUrl(channelId, { includeShorts }) {
+    return `https://www.youtube.com/feeds/videos.xml?playlist_id=${includeShorts ? 'UU' : 'UULF'}${channelId.slice(2)}`;
+}
+
+// Fetches and parses a channel's uploads feed; null if it can't be read.
+export async function fetchUploadsFeed(channel) {
+    const url = uploadsFeedUrl(channel.channelId, { includeShorts: !(channel.filterShorts ?? true) });
+    try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+        if (!res.ok) {
+            console.error(`[feed] ${url} returned ${res.status}`);
+            return null;
+        }
+        return parseFeed(await res.text());
+    } catch (err) {
+        console.error(`[feed] ${url} failed: ${err.message}`);
+        return null;
+    }
+}

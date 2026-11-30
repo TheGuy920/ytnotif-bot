@@ -1,12 +1,12 @@
 import { loadChannels, webhookUrl, lastPostKey, TEMPLATE } from './channels.js';
 import { renderStatus } from './status.js';
 import { handleApi, renewSubscriptions } from './admin.js';
-import { isFeed, parseFeed } from './feed.js';
+import { isFeed, parseFeed, fetchUploadsFeed } from './feed.js';
 import { SEEN_KEY, parseSeen, serializeSeen, seenKey, nowSec } from './seen.js';
 import { render, sendDiscordMessage } from './discord.js';
 import { verifySignature, channelIdFromTopic } from './hub.js';
 import { isShort } from './shorts.js';
-import { classifyEntry } from './policy.js';
+import { classifyEntry, feedVerdict } from './policy.js';
 import ADMIN_HTML from './admin.html';
 
 const NOTIFY_PATH = '/notifs';
@@ -103,7 +103,7 @@ async function processEntries(entries, env) {
         console.log(`${tag} "${entry.videoTitle}" published=${entry.publishedAt} updated=${entry.updatedAt}`);
 
         const key = seenKey(entry.channelId, entry.videoId);
-        const decision = classifyEntry({
+        let decision = classifyEntry({
             publishedAt: entry.publishedAt,
             updatedAt: entry.updatedAt,
             seen: seen.has(key) || added.has(key),
@@ -112,6 +112,24 @@ async function processEntries(entries, env) {
             ttlDays,
             editGapMinutes,
         });
+
+        // Looks like an edit, but could be a video that just went public:
+        // the public feed's <published> is when it became public.
+        if (decision.checkFeed) {
+            const verdict = feedVerdict({
+                feedEntries: await fetchUploadsFeed(channel),
+                videoId: entry.videoId,
+                pingUpdatedAt: entry.updatedAt,
+                editGapMinutes,
+            });
+            if (verdict.status !== 'became-public') {
+                console.log(`${tag} Skipping: ${decision.reason}, and ${verdict.status === 'edit' ? `the public feed shows it public since ${new Date(verdict.publishedAt * 1000).toISOString()}` : "it isn't in the public feed"}, so this is an edit ping.`);
+                continue;
+            }
+            console.log(`${tag} ${decision.reason}, but the public feed shows it became public at ${verdict.entry.publishedAt}; posting.`);
+            decision = { post: true, expires: verdict.publishedAt + ttlDays * 86400 };
+        }
+
         if (!decision.post) {
             console.log(`${tag} Skipping: ${decision.reason}`);
             continue;
