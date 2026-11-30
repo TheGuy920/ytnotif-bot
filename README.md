@@ -75,6 +75,9 @@ KV_STORE_ID=<your namespace id> npm run deploy
 # ... Deployed ytnotif-bot ... https://ytnotif-bot.<your-subdomain>.workers.dev
 ```
 
+`wrangler deploy` also creates the `ytnotif-recheck` queue (Cloudflare Queues, included in the free plan) the first
+time. If your deploy token can't create queues, run `npx wrangler queues create ytnotif-recheck` once.
+
 > **Callback URL:** there's nothing to configure. When you add a channel, the Worker tells the hub to call back
 > to the host you're using the admin page on (`https://<that host>/notifs`) and stores that URL with the
 > channel, so the hourly renewals reuse it. To pin one URL regardless, set `CALLBACK_URL` in `wrangler.jsonc`.
@@ -264,6 +267,7 @@ curl -X PUT https://<host>/api/channels/UCxxxxxxxxxxxxxxxxxxxxxx \
 | `READ_ONLY`     | var    | `"true"` makes the admin API reject every change. Set for Worker Previews.            |
 | `SEEN_TTL_DAYS` | var    | How long an announced video is remembered, counted from its publish date (default 30).   |
 | `EDIT_GAP_MINUTES` | var | A never-announced video whose `updated` time is more than this many minutes after its `published` time is treated as an edit ping (default 60). |
+| `RECHECK_DELAY_MINUTES` | var | Delay before the one-off second look at the public feed (default 10). |
 | `CALLBACK_URL`  | var    | Optional. Pins the hub callback URL instead of using the admin page's host.              |
 
 ### Templates
@@ -318,9 +322,14 @@ A video that sat members-only, private, unlisted or scheduled before going publi
 going-public ping keeps the original **upload** time as `published`, so it looks exactly like an edit to an old
 video. The channel's public uploads feed (`UULF…` without Shorts, or `UU…` when the channel posts Shorts) has the
 answer: there, `published` is when the video became **public**. So for a never-announced video that looks like an
-edit, the Worker fetches that feed once. If the feed's `published` is within `EDIT_GAP_MINUTES` of the ping's
-`updated`, the video just went public and is posted, however old it is. If the feed shows it public since long
-before, or it isn't in the feed (the 15 latest uploads), it's an edit and is skipped.
+edit, the Worker checks that feed twice:
+
+1. **Right away.** If the feed's `published` is within `EDIT_GAP_MINUTES` of the ping's `updated`, the video just
+   went public and is posted, however old it is.
+2. **Once more, `RECHECK_DELAY_MINUTES` (10) later**, if the first look didn't confirm it: the feed is cached, so a
+   video that just went public can be missing or stale in it at first. The re-check is a one-off delayed message
+   on a Cloudflare Queue (`ytnotif-recheck`). If the feed still shows the video public since long before, or still
+   doesn't list it (it only has the 15 latest uploads), it was an edit and is skipped.
 
 Everything else is skipped, with the reason in the logs. That covers edits to videos published before the Worker
 started tracking a channel, and to videos whose seen line has expired, so letting entries expire can't cause a
@@ -332,6 +341,8 @@ re-post either.
   channel's `last:` key).
 - **Status page:** one KV read plus one per channel, per uncached view. With 10 channels that's about 9,000 views
   a day before reaching the free tier's 100k reads.
+- **Feed checks:** only for pings that look like an edit: one feed fetch right away, and one queued re-check
+  (about 3 Queue operations of the free plan's 10,000 a day) if the first doesn't confirm it.
 - **Cron:** runs hourly but only renews subscriptions older than a day, plus failed ones after an hour. That's at
   most 40 per run, which stays under the free plan's 50-outbound-requests limit and copes with any number of
   channels.
@@ -352,6 +363,8 @@ re-post either.
 - **"Discord rejected the webhook URL".** The webhook was deleted or regenerated. Create a new one.
 - **`Secret WEBHOOK_… is not set`.** A channel references a secret name that doesn't exist. Check with
   `npx wrangler secret list`.
+- **Deploy fails mentioning the `ytnotif-recheck` queue.** Create it once with
+  `npx wrangler queues create ytnotif-recheck`, then deploy again.
 - **Build fails with "KV_STORE_ID must be set".** Add the `KV_STORE_ID` build variable (step 6), or prefix a
   local deploy with `KV_STORE_ID=<id>` (step 2).
 - **A direct `npx wrangler deploy` fails mentioning the KV namespace.** The placeholder wasn't replaced. Use
@@ -395,6 +408,8 @@ src/
   feed.js        Atom payload parser
   seen.js        seen-list format
   policy.js      post-or-skip decision for each notification, incl. the public-feed check
+  announce.js    posts one video to its channel's webhook
+  recheck.js     the delayed second look at the public feed (Queue consumer)
   discord.js     template rendering + webhook sender
   hub.js         hub subscribe + signature check
   shorts.js      Shorts detection

@@ -35,3 +35,21 @@ export const seenKey = (channelId, videoId) => `${channelId}:${videoId}`;
 export function nowSec() {
     return Math.floor(Date.now() / 1000);
 }
+
+// Re-reads the list just before writing so a notification handled in
+// parallel isn't clobbered, then merges our additions in.
+export async function saveSeen(env, added) {
+    if (added.size === 0) return;
+    for (let attempt = 1; ; attempt++) {
+        const current = parseSeen(await env.STORE.get(SEEN_KEY));
+        for (const [key, expires] of added) current.set(key, expires);
+        try {
+            await env.STORE.put(SEEN_KEY, serializeSeen(current));
+            return;
+        } catch (err) {
+            // KV allows ~1 write/sec per key; back off once and retry.
+            if (attempt >= 2) throw err;
+            await new Promise((r) => setTimeout(r, 1100));
+        }
+    }
+}

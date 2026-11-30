@@ -1,12 +1,12 @@
-import { loadChannels, webhookUrl, lastPostKey, TEMPLATE } from './channels.js';
+import { loadChannels } from './channels.js';
 import { renderStatus } from './status.js';
 import { handleApi, renewSubscriptions } from './admin.js';
 import { isFeed, parseFeed, fetchUploadsFeed } from './feed.js';
-import { SEEN_KEY, parseSeen, serializeSeen, seenKey, nowSec } from './seen.js';
-import { render, sendDiscordMessage } from './discord.js';
+import { SEEN_KEY, parseSeen, seenKey, saveSeen, nowSec } from './seen.js';
 import { verifySignature, channelIdFromTopic } from './hub.js';
-import { isShort } from './shorts.js';
 import { classifyEntry, feedVerdict } from './policy.js';
+import { postVideo } from './announce.js';
+import { scheduleRecheck, recheck } from './recheck.js';
 import ADMIN_HTML from './admin.html';
 
 const NOTIFY_PATH = '/notifs';
@@ -37,6 +37,19 @@ export default {
     // Hourly: renews hub subscriptions that are due (see `triggers.crons` in wrangler.jsonc).
     async scheduled(event, env, ctx) {
         if (env.STORE) await renewSubscriptions(env);
+    },
+
+    // Delayed feed re-checks queued by notifications (see src/recheck.js).
+    async queue(batch, env) {
+        for (const msg of batch.messages) {
+            try {
+                await recheck(msg.body, env);
+                msg.ack();
+            } catch (err) {
+                console.error('[recheck] Unhandled error:', err);
+                msg.retry();
+            }
+        }
     },
 };
 
@@ -123,7 +136,16 @@ async function processEntries(entries, env) {
                 editGapMinutes,
             });
             if (verdict.status !== 'became-public') {
-                console.log(`${tag} Skipping: ${decision.reason}, and ${verdict.status === 'edit' ? `the public feed shows it public since ${new Date(verdict.publishedAt * 1000).toISOString()}` : "it isn't in the public feed"}, so this is an edit ping.`);
+                // The feed is cached, so a video that just went public may be
+                // missing or stale in it: take one more look later.
+                const found = verdict.status === 'edit'
+                    ? `the public feed shows it public since ${new Date(verdict.publishedAt * 1000).toISOString()}`
+                    : "it isn't in the public feed";
+                const delayMinutes = await scheduleRecheck(env, entry).catch((err) => {
+                    console.error(`${tag} Couldn't queue a re-check:`, err.message);
+                    return 0;
+                });
+                console.log(`${tag} Skipping for now: ${decision.reason}, and ${found}${delayMinutes ? `; re-checking in ${delayMinutes} min` : ''}.`);
                 continue;
             }
             console.log(`${tag} ${decision.reason}, but the public feed shows it became public at ${verdict.entry.publishedAt}; posting.`);
@@ -134,61 +156,11 @@ async function processEntries(entries, env) {
             console.log(`${tag} Skipping: ${decision.reason}`);
             continue;
         }
-        const { expires } = decision;
-
-        if (channel.filterShorts ?? true) {
-            const short = await isShort(entry.videoId, entry.videoUrl);
-            if (short === true) {
-                console.log(`${tag} Skipping: YouTube Short.`);
-                added.set(key, expires);
-                continue;
-            }
-            if (short === null) console.log(`${tag} Couldn't tell if it's a Short; allowing.`);
-        }
-
-        const url = webhookUrl(channel, env);
-        if (!url) {
-            console.error(`${tag} Secret ${channel.webhook} is not set; can't post.`);
-            continue;
-        }
-
-        try {
-            await sendDiscordMessage(url, render(channel.template ?? TEMPLATE, entry));
-            console.log(`${tag} Posted to Discord.`);
-            added.set(key, expires);
-            await env.STORE.put(
-                lastPostKey(entry.channelId),
-                JSON.stringify({
-                    videoId: entry.videoId,
-                    title: entry.videoTitle,
-                    url: entry.videoUrl,
-                    publishedAt: entry.publishedAt,
-                    postedAt: new Date().toISOString(),
-                })
-            ).catch((err) => console.error(`${tag} Couldn't record last post:`, err.message));
-        } catch (err) {
-            console.error(`${tag} Failed to post:`, err.message);
-        }
+        const result = await postVideo(entry, channel, env, tag);
+        if (result !== 'failed') added.set(key, seen.get(key) ?? decision.expires);
     }
 
-    if (added.size > 0) await saveSeen(env, added);
-}
-
-// Re-reads the list just before writing so a notification handled in
-// parallel isn't clobbered, then merges our additions in.
-async function saveSeen(env, added) {
-    for (let attempt = 1; ; attempt++) {
-        const current = parseSeen(await env.STORE.get(SEEN_KEY));
-        for (const [key, expires] of added) current.set(key, expires);
-        try {
-            await env.STORE.put(SEEN_KEY, serializeSeen(current));
-            return;
-        } catch (err) {
-            // KV allows ~1 write/sec per key; back off once and retry.
-            if (attempt >= 2) throw err;
-            await new Promise((r) => setTimeout(r, 1100));
-        }
-    }
+    await saveSeen(env, added);
 }
 
 function callbackPath(env) {
