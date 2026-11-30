@@ -32,6 +32,12 @@
 		// call back to whatever host the admin page is opened on, + /notifs.
 		// "CALLBACK_URL": "https://yt.example.com/notifs"
 	},
+	// Delayed one-time re-check of the public feed (src/recheck.js). Deploy
+	// creates the queue if it doesn't exist. Previews don't get it.
+	"queues": {
+		"producers": [{ "binding": "RECHECK", "queue": "ytnotif-recheck" }],
+		"consumers": [{ "queue": "ytnotif-recheck", "max_retries": 2 }]
+	},
 	"observability": {
 		"enabled": true
 	},
